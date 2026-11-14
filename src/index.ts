@@ -49,11 +49,25 @@ const OPTIONS = new Map<string, Field>([...FIELDS.map((field) => [field, field] 
 /** The error values Google Sheets shows in a cell. A formula referencing such a cell gets it as this string. */
 const SHEETS_ERRORS = new Set(['#REF!', '#ERROR!', '#N/A', '#NAME?', '#VALUE!', '#DIV/0!', '#NUM!', '#NULL!']);
 
+/** What a lookup found out on the way, for the logs. Fields stay undefined when the lookup stopped before them. */
+export interface LookupDetails {
+  /** The canonical name of the source, like `morningstar` for "Morningstar UK" or a blank argument. */
+  resolvedSource?: string;
+  /** Whether the data, or the cached error, came from the cache instead of the source. */
+  cacheHit?: boolean;
+}
+
 /**
- * Returns one value for an asset. Always throws `MuFundsError`: anything
- * unexpected from a source is wrapped as `SOURCE_UNAVAILABLE`.
+ * Returns one value for an asset, and fills `details` as it goes. Always throws
+ * `MuFundsError`: anything unexpected from a source is wrapped as `SOURCE_UNAVAILABLE`.
  */
-export function getAssetValue(option: unknown, id: unknown, source: unknown, services: Services): string | number {
+export function getAssetValue(
+  option: unknown,
+  id: unknown,
+  source: unknown,
+  services: Services,
+  details: LookupDetails = {},
+): string | number {
   const field = OPTIONS.get(normalize(option));
   if (!field) {
     throw new MuFundsError('UNKNOWN_OPTION');
@@ -71,9 +85,10 @@ export function getAssetValue(option: unknown, id: unknown, source: unknown, ser
   }
 
   const { name, load } = resolveSource(source);
+  details.resolvedSource = name;
   let data: AssetData;
   try {
-    data = loadCached(services.cache, `${CACHE_VERSION}:${name}:${assetId}`, () => load(assetId, services));
+    data = loadCached(services.cache, `${CACHE_VERSION}:${name}:${assetId}`, () => load(assetId, services), details);
   } catch (error) {
     throw toMuFundsError(error);
   }
@@ -91,8 +106,9 @@ export function getAssetValue(option: unknown, id: unknown, source: unknown, ser
  * and internal message. Any other error isn't cached, so that lookup is tried again next time.
  * One entry holds every field, or the error, so cells asking for different options of an asset share it.
  */
-function loadCached(cache: Cache, key: string, load: () => AssetData): AssetData {
+function loadCached(cache: Cache, key: string, load: () => AssetData, details: LookupDetails): AssetData {
   const cached = cache.get(key);
+  details.cacheHit = cached !== null;
   if (cached !== null) {
     const entry = JSON.parse(cached) as CacheEntry;
     if ('error' in entry) {
@@ -116,25 +132,31 @@ function loadCached(cache: Cache, key: string, load: () => AssetData): AssetData
   return data;
 }
 
-/** The `=muFunds()` custom function, wired to Apps Script services. */
+/**
+ * The `=muFunds()` custom function, wired to Apps Script services. Logs every call
+ * except `NONE` errors, with `Logger`, which, unlike console, sends objects to Cloud
+ * Logging as a structured jsonPayload. Every entry has `outcome` (`OK` or the error code)
+ * and the same `context`, so proportions can be computed across successes and errors.
+ */
 export function muFunds(option: unknown, id: unknown, source: unknown): string | number {
+  const details: LookupDetails = {};
+  const context = () => ({ option, id, source, ...details });
+  let value: string | number;
   try {
-    return getAssetValue(option, id, source, appsScriptServices());
+    value = getAssetValue(option, id, source, appsScriptServices(), details);
   } catch (caught) {
     const error = toMuFundsError(caught);
     if (error.severity === 'NONE') {
       throw error;
     }
-    // Logger, unlike console, sends objects to Cloud Logging as a structured jsonPayload.
     // `message` is the summary line in Logs Explorer, so it gets the detailed internal message.
     const entry = {
+      outcome: error.code,
       errorCode: error.code,
       message: error.internalMessage,
       userMessage: error.message,
       context: {
-        option,
-        id,
-        source,
+        ...context(),
         // For a wrapped error, the original stack is the useful one.
         stack: error.cause instanceof Error ? error.cause.stack : error.stack,
       },
@@ -146,6 +168,10 @@ export function muFunds(option: unknown, id: unknown, source: unknown): string |
     }
     throw error;
   }
+  // A readable summary line; the fields to query on are in `context`.
+  const message = `OK: ${String(option)} of ${String(id)} from ${details.resolvedSource}${details.cacheHit ? ' (cached)' : ''}`;
+  Logger.log({ outcome: 'OK', message, context: context() }); // Shows as INFO.
+  return value;
 }
 
 function normalize(value: unknown): string {

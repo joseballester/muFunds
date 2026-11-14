@@ -263,7 +263,7 @@ describe('getAssetValue cache', () => {
 
 describe('muFunds', () => {
   // Stand-ins for the Apps Script globals, which Node doesn't have.
-  const scope = globalThis as { Logger?: unknown; UrlFetchApp?: unknown };
+  const scope = globalThis as { Logger?: unknown; UrlFetchApp?: unknown; CacheService?: unknown };
   const logged: { level: 'log' | 'severe'; entry: LogEntry }[] = [];
 
   beforeEach(() => {
@@ -282,6 +282,7 @@ describe('muFunds', () => {
   afterEach(() => {
     delete scope.Logger;
     delete scope.UrlFetchApp;
+    delete scope.CacheService;
   });
 
   it('logs expected errors at INFO with Logger.log', () => {
@@ -293,6 +294,7 @@ describe('muFunds', () => {
     const { level, entry } = logged[0]!;
     assert.equal(level, 'log');
     assert.deepEqual(entry, {
+      outcome: 'UNKNOWN_OPTION',
       errorCode: 'UNKNOWN_OPTION',
       message: 'Unknown option',
       userMessage: ERRORS.UNKNOWN_OPTION.message,
@@ -315,6 +317,64 @@ describe('muFunds', () => {
 
     assert.equal(logged.length, 0);
   });
+
+  it('logs successful calls at INFO with the source and whether the cache served them', () => {
+    const cache = new Map<string, string>();
+    scope.CacheService = {
+      getScriptCache: () => ({
+        get: (key: string) => cache.get(key) ?? null,
+        put: (key: string, value: string) => cache.set(key, value),
+      }),
+    };
+    scope.UrlFetchApp = {
+      fetch: () => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ rows: [{ ClosePrice: 10 }] }),
+      }),
+    };
+
+    assert.equal(muFunds('nav', 'asset_id', 'Morningstar UK'), 10);
+    assert.equal(muFunds('NAV', 'asset_id', undefined), 10);
+
+    assert.deepEqual(logged, [
+      {
+        level: 'log',
+        entry: {
+          outcome: 'OK',
+          message: 'OK: nav of asset_id from morningstar',
+          context: {
+            option: 'nav',
+            id: 'asset_id',
+            source: 'Morningstar UK',
+            resolvedSource: 'morningstar',
+            cacheHit: false,
+          },
+        },
+      },
+      {
+        level: 'log',
+        entry: {
+          outcome: 'OK',
+          message: 'OK: NAV of asset_id from morningstar (cached)',
+          context: { option: 'NAV', id: 'asset_id', source: undefined, resolvedSource: 'morningstar', cacheHit: true },
+        },
+      },
+    ]);
+  });
+
+  it('logs the source and cache state of a failed lookup', () => {
+    assert.throws(() => muFunds('nav', 'N5396', 'quefondos'), { message: ERRORS.SOURCE_UNAVAILABLE.message });
+    assert.throws(() => muFunds('nav', 'asset_id', 'unknown_source'), { message: ERRORS.UNKNOWN_SOURCE.message });
+
+    assert.equal(logged[0]!.entry.outcome, 'SOURCE_UNAVAILABLE');
+    assert.equal(logged[0]!.entry.context.resolvedSource, 'quefondos');
+    assert.equal(logged[0]!.entry.context.cacheHit, false);
+    // Stopped before resolving the source, so neither is known.
+    assert.equal(logged[1]!.entry.outcome, 'UNKNOWN_SOURCE');
+    assert.equal('resolvedSource' in logged[1]!.entry.context, false);
+    assert.equal('cacheHit' in logged[1]!.entry.context, false);
+  });
+
   it('shows unexpected errors as SOURCE_UNAVAILABLE and logs the original at ERROR', () => {
     assert.throws(() => muFunds('nav', 'N5396', 'quefondos'), {
       message: ERRORS.SOURCE_UNAVAILABLE.message,
@@ -356,8 +416,16 @@ describe('muFunds', () => {
 });
 
 interface LogEntry {
-  errorCode: string;
+  outcome: string;
+  errorCode?: string;
   message: string;
-  userMessage: string;
-  context: { stack?: string };
+  userMessage?: string;
+  context: {
+    option?: unknown;
+    id?: unknown;
+    source?: unknown;
+    resolvedSource?: string;
+    cacheHit?: boolean;
+    stack?: string;
+  };
 }
